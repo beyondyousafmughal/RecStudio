@@ -6,3 +6,5 @@ release/
 .env
 .env.*
 settings.json
+
+recordings/

@@ -334,8 +334,8 @@ async function resolveVideoDurationMs(
       } catch {
         finish()
       }
-      // Hard safety timeout so MediaRecorder Infinity duration never hangs Editor load
-      setTimeout(finish, 1200)
+      // Hard safety timeout so slow WebM Infinity duration probes don't clip the timeline early
+      setTimeout(finish, 5000)
     })
   } else if (video.readyState < 2) {
     await new Promise<void>((resolve) => {
@@ -347,11 +347,13 @@ async function resolveVideoDurationMs(
         resolve()
       }
       video.addEventListener('loadeddata', done)
-      setTimeout(done, 1200)
+      setTimeout(done, 2500)
     })
   }
 
-  return Number.isFinite(resolvedMs) && resolvedMs > 0 ? Math.max(100, resolvedMs) : safeFallback
+  return Number.isFinite(resolvedMs) && resolvedMs > 0
+    ? Math.max(100, Math.max(resolvedMs, safeFallback > 0 && !Number.isFinite(video.duration) ? safeFallback : 0))
+    : safeFallback
 }
 
 export default function EditorView({

@@ -2609,9 +2609,9 @@ async function spawnFfmpegGdiSegmentWithFps(
           '-f', 'gdigrab',
           '-probesize', '32M',
           '-analyzeduration', '0',
-          '-rtbufsize', targetFps === 60 ? '128M' : '64M',
+          '-rtbufsize', targetFps === 60 ? '256M' : '128M',
           '-framerate', String(targetFps),
-          '-thread_queue_size', targetFps === 60 ? '1024' : '512',
+          '-thread_queue_size', targetFps === 60 ? '2048' : '1024',
           '-draw_mouse', '0',
           '-offset_x', String(capRect.x),
           '-offset_y', String(capRect.y),
@@ -2622,7 +2622,6 @@ async function spawnFfmpegGdiSegmentWithFps(
           '-tune', 'zerolatency',
           '-threads', '0',
           '-pix_fmt', 'yuv420p',
-          '-movflags', '+faststart',
           segPath,
         ],
         { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true }
@@ -2659,10 +2658,24 @@ async function spawnFfmpegGdiSegmentWithFps(
           }
           settle(true)
         }
+        if (/(real-time buffer|buffer.*full|too full|frame.*drop|i\/o error|conversion failed|error opening)/i.test(txt)) {
+          const line = txt.trim().slice(-280)
+          console.warn('[FFmpegGDI] Capture warning:', line)
+          writeCrashLog('ffmpeg-gdi-warn', line)
+        }
       })
 
-      proc.on('error', () => settle(false))
-      proc.on('close', () => settle(false))
+      proc.on('error', (err) => {
+        console.warn('[FFmpegGDI] Spawn error:', err)
+        settle(false)
+      })
+      proc.on('close', (code) => {
+        if (code !== null && code !== 0 && code !== 255 && isRecordingActive && !isStoppingRecording) {
+          console.warn('[FFmpegGDI] Segment exited unexpectedly mid-recording with code:', code)
+          writeCrashLog('ffmpeg-gdi-unexpected-exit', `exit code=${code}`)
+        }
+        settle(false)
+      })
     } catch {
       resolve({ ok: false, proc: null, segPath })
     }
@@ -2721,14 +2734,18 @@ function gracefulStopFfmpegSegment(proc: ChildProcess | null): Promise<void> {
       resolve()
     }
 
-    // Treat FFmpeg normal stop exits (0, 255, or clean signal termination) cleanly
+    // Strictly await 'close' (not 'exit') so stdio pipes and MP4 moov trailer flush completely
     proc.once('close', done)
-    proc.once('exit', done)
 
     try {
       if (proc.stdin && !proc.stdin.destroyed && proc.stdin.writable) {
-        proc.stdin.write('q\n')
-        proc.stdin.end()
+        proc.stdin.write('q\n', () => {
+          try {
+            proc.stdin?.end()
+          } catch {
+            // ignore
+          }
+        })
       } else {
         proc.kill('SIGTERM')
       }
@@ -2740,24 +2757,72 @@ function gracefulStopFfmpegSegment(proc: ChildProcess | null): Promise<void> {
       }
     }
 
-    // Safe ~6s timeout fallback terminating ONLY this ffmpeg pid cleanly
+    // Generous 15s grace window so long recordings flush their MP4 trailer cleanly before SIGTERM/kill
     const graceTimer = setTimeout(() => {
       if (proc.exitCode === null) {
+        console.warn('[FFmpegGDI] Graceful stop timed out at 15s; sending SIGTERM')
         try {
           proc.kill('SIGTERM')
         } catch {
           // ignore
         }
       }
-    }, 4800)
+    }, 15000)
 
     const killTimer = setTimeout(() => {
       if (proc.exitCode === null) {
+        console.warn('[FFmpegGDI] FFmpeg hung past 18s; forcing termination')
         terminateChildProcess(proc, true)
       }
       done()
-    }, 6000)
+    }, 18000)
   })
+}
+
+async function writeBufferViaStream(filePath: string, data: Buffer): Promise<void> {
+  await fs.promises.mkdir(path.dirname(filePath), { recursive: true })
+  await new Promise<void>((resolve, reject) => {
+    let settled = false
+    const finishOk = () => {
+      if (settled) return
+      settled = true
+      resolve()
+    }
+    const finishErr = (err: unknown) => {
+      if (settled) return
+      settled = true
+      reject(err)
+    }
+
+    const stream = fs.createWriteStream(filePath)
+    stream.once('error', finishErr)
+    stream.once('close', finishOk)
+    stream.end(data)
+  })
+}
+
+async function remuxWebmWithDuration(webmPath: string): Promise<void> {
+  if (!webmPath || !fs.existsSync(webmPath)) return
+  const fixedPath = `${webmPath}.remux.webm`
+  try {
+    const ok = await runFfmpegCommand(
+      ['-y', '-i', webmPath, '-c', 'copy', fixedPath],
+      180000
+    )
+    if (ok && fs.existsSync(fixedPath) && fs.statSync(fixedPath).size > 256) {
+      await waitForOutputFileReady(fixedPath, 3000)
+      fs.renameSync(fixedPath, webmPath)
+    } else if (fs.existsSync(fixedPath)) {
+      fs.unlinkSync(fixedPath)
+    }
+  } catch (err) {
+    console.warn('[WebMRemux] Failed to rewrite duration metadata:', err)
+    try {
+      if (fs.existsSync(fixedPath)) fs.unlinkSync(fixedPath)
+    } catch {
+      // ignore
+    }
+  }
 }
 
 async function waitForOutputFileReady(filePath: string, timeoutMs = 2000): Promise<void> {
@@ -2874,7 +2939,7 @@ async function finalizeFfmpegCapture(
   try {
     if (audioBuffer && audioBuffer.byteLength > 128) {
       tmpAudioPath = path.join(outputDir, `.tmp_aud_${session.stamp}.webm`)
-      fs.writeFileSync(tmpAudioPath, Buffer.from(audioBuffer))
+      await writeBufferViaStream(tmpAudioPath, Buffer.from(audioBuffer))
     }
 
     let videoSourceInputArgs: string[]
@@ -2889,19 +2954,24 @@ async function finalizeFfmpegCapture(
 
     if (tmpAudioPath) {
       try {
-        const muxOk = await runFfmpegCommand([
-          '-y',
-          ...videoSourceInputArgs,
-          '-i', tmpAudioPath,
-          '-map', '0:v:0',
-          '-map', '1:a:0',
-          '-c:v', 'copy',
-          '-c:a', 'aac',
-          '-b:a', '192k',
-          '-shortest',
-          '-movflags', '+faststart',
-          finalPath,
-        ])
+        // Pad shorter audio streams with silence (-af apad) so -shortest cuts strictly at 0:v:0 end and never truncates video
+        const muxOk = await runFfmpegCommand(
+          [
+            '-y',
+            ...videoSourceInputArgs,
+            '-i', tmpAudioPath,
+            '-map', '0:v:0',
+            '-map', '1:a:0',
+            '-c:v', 'copy',
+            '-c:a', 'aac',
+            '-b:a', '192k',
+            '-af', 'apad',
+            '-shortest',
+            '-movflags', '+faststart',
+            finalPath,
+          ],
+          180000
+        )
         if (muxOk && fs.existsSync(finalPath) && fs.statSync(finalPath).size > 256) {
           return finalPath
         }
@@ -2911,18 +2981,34 @@ async function finalizeFfmpegCapture(
       }
     }
 
-    // Video-only copy or lossless concat fallback if audio stream was empty/corrupt
+    // Video-only faststart remux (or concat) so moov + duration metadata are valid from frame 0
     if (validSegs.length === 1) {
+      const fastOk = await runFfmpegCommand(
+        [
+          '-y',
+          '-i', validSegs[0],
+          '-c', 'copy',
+          '-movflags', '+faststart',
+          finalPath,
+        ],
+        180000
+      )
+      if (fastOk && fs.existsSync(finalPath) && fs.statSync(finalPath).size > 256) {
+        return finalPath
+      }
       fs.copyFileSync(validSegs[0], finalPath)
       return finalPath
     }
-    const concatOk = await runFfmpegCommand([
-      '-y',
-      ...videoSourceInputArgs,
-      '-c', 'copy',
-      '-movflags', '+faststart',
-      finalPath,
-    ])
+    const concatOk = await runFfmpegCommand(
+      [
+        '-y',
+        ...videoSourceInputArgs,
+        '-c', 'copy',
+        '-movflags', '+faststart',
+        finalPath,
+      ],
+      180000
+    )
     if (concatOk && fs.existsSync(finalPath) && fs.statSync(finalPath).size > 256) {
       return finalPath
     }
@@ -3298,7 +3384,8 @@ ipcMain.handle(
         if (camBlob && camBlob.byteLength > 64) {
           try {
             camPath = path.join(outputDir, `${basename}_cam.webm`)
-            fs.writeFileSync(camPath, Buffer.from(camBlob))
+            await writeBufferViaStream(camPath, Buffer.from(camBlob))
+            await remuxWebmWithDuration(camPath)
           } catch (camErr) {
             console.warn('[Stop] Failed to write webcam track, continuing screen-only:', camErr)
             camPath = null
@@ -3307,17 +3394,7 @@ ipcMain.handle(
 
         const primary = screen.getPrimaryDisplay()
         const originMs = recordingStartTime > 0 ? recordingStartTime : recordingStartTimeMs
-        const durationMs = originMs > 0 ? Math.max(0, Date.now() - originMs - totalPausedMs) : 0
-
-        if (isFullCamActive) {
-          finalizeOpenFullCamSegment(durationMs)
-        }
-        const mainSegmentsSnapshot = [...recordedFullCamSegments]
-        isFullCamActive = false
-        fullCamOpenStartMs = null
-        recordedFullCamSegments = []
-        recordingStartTimeMs = 0
-        broadcastFullCamState()
+        const wallDurationMs = originMs > 0 ? Math.max(0, Date.now() - originMs - totalPausedMs) : 0
 
         const capW = Math.max(1, activeCaptureMeta.physRect.w)
         const capH = Math.max(1, activeCaptureMeta.physRect.h)
@@ -3334,7 +3411,8 @@ ipcMain.handle(
             writeCrashLog('recorder:stop-ffmpeg-fallback', ffErr)
             if (blob && blob.byteLength > 256) {
               videoPath = path.join(outputDir, `${basename}.webm`)
-              fs.writeFileSync(videoPath, Buffer.from(blob))
+              await writeBufferViaStream(videoPath, Buffer.from(blob))
+              await remuxWebmWithDuration(videoPath)
               cursorHiddenFlag = Boolean(nativeCursorHidden)
             } else {
               throw ffErr
@@ -3342,15 +3420,32 @@ ipcMain.handle(
           }
         } else {
           videoPath = path.join(outputDir, `${basename}.webm`)
-          fs.writeFileSync(videoPath, Buffer.from(blob))
+          await writeBufferViaStream(videoPath, Buffer.from(blob))
+          await remuxWebmWithDuration(videoPath)
           cursorHiddenFlag =
             typeof nativeCursorHidden === 'boolean'
               ? nativeCursorHidden
               : activeCaptureMeta.nativeCursorHidden
         }
 
-        // Wait briefly until the output media file is present, >0 bytes, and its write handle is released
-        await waitForOutputFileReady(videoPath, 2000)
+        // Wait until the final remuxed media file is flushed, >0 bytes, and its write handle is closed
+        await waitForOutputFileReady(videoPath, 5000)
+
+        const probedDurationSec = await probeMediaDurationSec(videoPath)
+        const durationMs =
+          probedDurationSec && Number.isFinite(probedDurationSec) && probedDurationSec > 0
+            ? Math.max(wallDurationMs, Math.round(probedDurationSec * 1000))
+            : wallDurationMs
+
+        if (isFullCamActive) {
+          finalizeOpenFullCamSegment(durationMs)
+        }
+        const mainSegmentsSnapshot = [...recordedFullCamSegments]
+        isFullCamActive = false
+        fullCamOpenStartMs = null
+        recordedFullCamSegments = []
+        recordingStartTimeMs = 0
+        broadcastFullCamState()
 
         const finalizedLiveAnnotations = liveAnnotations.map((item) => ({
           ...item,

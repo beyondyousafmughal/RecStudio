@@ -46,6 +46,8 @@ export function useRecorder(options?: { fromDock?: boolean }) {
   const cropVideoRef = useRef<HTMLVideoElement | null>(null)
   const chunksRef = useRef<Blob[]>([])
   const camChunksRef = useRef<Blob[]>([])
+  const chunkQueueRef = useRef<Promise<void>>(Promise.resolve())
+  const camChunkQueueRef = useRef<Promise<void>>(Promise.resolve())
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const hudSyncTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
 
@@ -362,6 +364,7 @@ export function useRecorder(options?: { fromDock?: boolean }) {
 
         let camRecorder: MediaRecorder | null = null
         camChunksRef.current = []
+        camChunkQueueRef.current = Promise.resolve()
         if (webcamEnabled) {
           try {
             const camStream = await navigator.mediaDevices.getUserMedia({
@@ -386,7 +389,11 @@ export function useRecorder(options?: { fromDock?: boolean }) {
               videoBitsPerSecond: 3_000_000,
             })
             camRecorder.ondataavailable = (e) => {
-              if (e.data && e.data.size > 0) camChunksRef.current.push(e.data)
+              const data = e.data
+              if (!data || data.size <= 0) return
+              camChunkQueueRef.current = camChunkQueueRef.current.then(() => {
+                camChunksRef.current.push(data)
+              })
             }
             camRecorderRef.current = camRecorder
           } catch (camErr) {
@@ -404,6 +411,7 @@ export function useRecorder(options?: { fromDock?: boolean }) {
         }
 
         chunksRef.current = []
+        chunkQueueRef.current = Promise.resolve()
         let mr: MediaRecorder | null = null
 
         if (usingFfmpegVideo) {
@@ -439,7 +447,11 @@ export function useRecorder(options?: { fromDock?: boolean }) {
 
         if (mr) {
           mr.ondataavailable = (e) => {
-            if (e.data && e.data.size > 0) chunksRef.current.push(e.data)
+            const data = e.data
+            if (!data || data.size <= 0) return
+            chunkQueueRef.current = chunkQueueRef.current.then(() => {
+              chunksRef.current.push(data)
+            })
           }
           mediaRecorderRef.current = mr
           mr.start(500)
@@ -568,31 +580,79 @@ export function useRecorder(options?: { fromDock?: boolean }) {
   }, [pushHudState])
 
   const stopMediaRecorderSafely = useCallback(
-    (recorder: MediaRecorder | null, timeoutMs = 3000): Promise<void> => {
+    async (
+      recorder: MediaRecorder | null,
+      queueRef: React.MutableRefObject<Promise<void>>,
+      timeoutMs = 15000
+    ): Promise<void> => {
       if (!recorder || recorder.state === 'inactive') {
-        return Promise.resolve()
+        await queueRef.current
+        return
       }
-      return new Promise<void>((resolve) => {
+      await new Promise<void>((resolve) => {
         let settled = false
+        let onStopSeen = false
+        let finalDataSeen = false
+        const prevOnData = recorder.ondataavailable
+
+        const cleanup = () => {
+          recorder.removeEventListener('dataavailable', onFinalData)
+          recorder.removeEventListener('stop', onStopEvt)
+          recorder.removeEventListener('error', onErrEvt)
+          clearTimeout(timer)
+          clearTimeout(graceAfterStopTimer)
+        }
+
+        let graceAfterStopTimer: ReturnType<typeof setTimeout> | undefined
         const done = () => {
           if (settled) return
           settled = true
-          clearTimeout(timer)
+          cleanup()
           resolve()
         }
+
+        const maybeFinish = () => {
+          if (onStopSeen && finalDataSeen) done()
+        }
+
+        const onFinalData = (e: BlobEvent) => {
+          // Ensure any data event delivered during stop finishes enqueueing before resolving
+          if (e.data && e.data.size > 0 && !prevOnData) {
+            queueRef.current = queueRef.current.then(() => {})
+          }
+          finalDataSeen = true
+          maybeFinish()
+        }
+
+        const onStopEvt = () => {
+          onStopSeen = true
+          if (finalDataSeen) {
+            done()
+          } else {
+            // Allow final queued dataavailable event to deliver cleanly if triggered around stop
+            graceAfterStopTimer = setTimeout(done, 120)
+          }
+        }
+
+        const onErrEvt = () => done()
+
         const timer = setTimeout(() => {
           console.warn('[Recorder] MediaRecorder.stop() timed out; continuing finalization.')
           done()
         }, timeoutMs)
 
-        recorder.onstop = () => done()
-        recorder.onerror = () => done()
+        recorder.addEventListener('dataavailable', onFinalData)
+        recorder.addEventListener('stop', onStopEvt)
+        recorder.addEventListener('error', onErrEvt)
+
         try {
           if (recorder.state === 'recording' || recorder.state === 'paused') {
-            try {
-              recorder.requestData()
-            } catch {
-              // ignore flush error before stop
+            if (recorder.state === 'recording') {
+              try {
+                recorder.requestData()
+              } catch {
+                // ignore flush error before stop
+              }
             }
             recorder.stop()
           } else {
@@ -603,6 +663,8 @@ export function useRecorder(options?: { fromDock?: boolean }) {
           done()
         }
       })
+      // Strictly wait for all queued ondataavailable pushes to complete in order
+      await queueRef.current
     },
     []
   )
@@ -649,10 +711,10 @@ export function useRecorder(options?: { fromDock?: boolean }) {
         const outputDir = await window.electronAPI.getRecordingsPath()
 
         await Promise.all([
-          stopMediaRecorderSafely(mr, 3000),
-          stopMediaRecorderSafely(camMr, 3000),
+          stopMediaRecorderSafely(mr, chunkQueueRef, 15000),
+          stopMediaRecorderSafely(camMr, camChunkQueueRef, 15000),
         ])
-        await new Promise((r) => setTimeout(r, 40))
+        await Promise.all([chunkQueueRef.current, camChunkQueueRef.current])
 
         if (mr) {
           try {

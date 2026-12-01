@@ -1,6 +1,6 @@
 {
   "name": "recstudio",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "productName": "RecStudio",
   "description": "RecStudio — Pro Desktop Screen Recorder & Studio Editor",
   "main": "dist-electron/main.js",
